@@ -1,0 +1,58 @@
+name: CI/CD ACR to VM
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_LOGIN_SERVER }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push images
+        env:
+          REGISTRY: ${{ secrets.ACR_LOGIN_SERVER }}
+        run: |
+          for svc in vote result worker; do
+            docker build -t $REGISTRY/$svc:latest -t $REGISTRY/$svc:${{ github.sha }} ./$svc
+            docker push --all-tags $REGISTRY/$svc
+          done
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ${{ secrets.ACR_LOGIN_SERVER }}
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+      TARGET: ${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare SSH
+        env:
+          KEY: ${{ secrets.VM_SSH_KEY }}
+          HOST: ${{ secrets.VM_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$KEY" > ~/.ssh/id_key
+          chmod 600 ~/.ssh/id_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy
+        run: |
+          SSH="ssh -i $HOME/.ssh/id_key $TARGET"
+          $SSH "mkdir -p ~/app"
+          scp -i ~/.ssh/id_key -r docker-compose.yml healthchecks $TARGET:~/app/
+          $SSH "chmod +x ~/app/healthchecks/*.sh"
+          $SSH "printf 'ACR_LOGIN_SERVER=%s\nIMAGE_TAG=%s\n' '$REGISTRY' '${{ github.sha }}' > ~/app/.env"
+          echo "$ACR_PASSWORD" | $SSH "sudo docker login $REGISTRY -u $ACR_USERNAME --password-stdin"
+          $SSH "cd ~/app && sudo docker compose pull && sudo docker compose up -d --no-build"
